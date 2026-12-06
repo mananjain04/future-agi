@@ -440,7 +440,7 @@ def check_env(compose_text, reference_text, generators):
                     "docker-compose.yml or deploy/update/env-generators.json, and deploy/env-reference.toml")
 
 
-def check_migration_layout(apps, loader, settings, mapping):
+def check_migration_layout(apps, loader, settings, mapping, *, allow_unsupported_ee=False):
     update = "deploy/update/migration-apps.json and the fixed host observer together"
     require(mapping.get("schema_version") == 1, "unsupported migration app mapping", update)
     require(not getattr(settings, "MIGRATION_MODULES", {}), "custom MIGRATION_MODULES is unsupported", "tfc/settings/settings.py; use default app migrations")
@@ -451,7 +451,8 @@ def check_migration_layout(apps, loader, settings, mapping):
         require(label in expected and expected[label]["module"] == config.name,
                 f"INSTALLED_APPS: unknown label/module {label} ({config.name})", update)
         row = expected[label]
-        require(row["condition"] != "unsupported_ee", f"{label}: not a supported OSS app", "tfc/settings/settings.py and deploy/update/migration-apps.json")
+        if not allow_unsupported_ee:
+            require(row["condition"] != "unsupported_ee", f"{label}: not a supported OSS app", "tfc/settings/settings.py and deploy/update/migration-apps.json")
         require(Path(config.path).as_posix().endswith("/" + row["source_root"]),
                 f"{label}: source root differs from mapping", update)
         require((label in loader.migrated_apps) == row["migrations"], f"{label}: migration package presence changed", update)
@@ -466,6 +467,12 @@ def check_migration_layout(apps, loader, settings, mapping):
             # Repo-shipped conditional apps must not silently disappear.
             root = backend_root / row["source_root"]
             require((label in actual) == root.is_dir(), f"conditional app {label}: presence differs from registry", update)
+        elif allow_unsupported_ee and row["condition"] == "unsupported_ee":
+            root = backend_root / row["source_root"]
+            require((label in actual) == root.is_dir(), f"enterprise app {label}: presence differs from registry", update)
+    if allow_unsupported_ee:
+        require(any(r["condition"] == "unsupported_ee" and r["migrations"] and r["label"] in actual for r in expected.values()),
+                "enterprise pass loaded no enterprise-only migration apps", update)
     for (label, name), migration in loader.disk_migrations.items():
         require(label in actual and label in expected, f"MigrationLoader: unknown active label {label}", update)
         require(not migration.replaces, f"{label}.{name}: squashed/replaces migrations are unsupported", "that migration; retain the unsquashed migration chain")
@@ -1120,7 +1127,123 @@ def check_registry_models(apps, registry, mapping):
                 "deploy/update/high-volume-tables.json, retaining historical table coverage")
 
 
-def django_gate(root, paths, mapping, registry):
+def enterprise_migration_paths(paths, mapping):
+    ee_parents = {
+        Path("futureagi") / row["source_root"] / "migrations"
+        for row in mapping["apps"]
+        if row.get("condition") == "unsupported_ee"
+    }
+    return [path for path in paths if Path(path).parent in ee_parents]
+
+
+def _run_enterprise_gate(root, paths, mapping, registry):
+    sys.path.insert(0, str(root / "futureagi"))
+    os.environ["DJANGO_SETTINGS_MODULE"] = "tfc.settings.settings"
+    with contextlib.redirect_stdout(sys.stderr):
+        import django
+        django.setup()
+        from django.apps import apps
+        from django.conf import settings
+        from django.db.migrations.loader import MigrationLoader
+        loader = MigrationLoader(None, ignore_no_migrations=True, replace_migrations=False)
+        check_migration_layout(apps, loader, settings, mapping, allow_unsupported_ee=True)
+        check_registry_models(apps, registry, mapping)
+        rehearsals = lint_migrations(loader, paths, root, registry, mapping=None)
+    actual_labels = {a.label for a in apps.get_app_configs()}
+    ee_labels = sorted(
+        row["label"] for row in mapping["apps"]
+        if row.get("condition") == "unsupported_ee" and row["label"] in actual_labels
+    )
+    return {
+        "enterprise_inventory_loaded": True,
+        "ee_labels": ee_labels,
+        "linted_paths": list(paths),
+        "rehearsals": rehearsals,
+    }
+
+
+def enterprise_django_gate(root, paths, mapping, registry):
+    expected_ee = sorted(
+        row["label"] for row in mapping["apps"]
+        if row.get("condition") == "unsupported_ee"
+        and row.get("migrations")
+        and (root / "futureagi" / row["source_root"]).is_dir()
+    )
+    require(bool(expected_ee),
+            "no enterprise-only migration apps configured or present for enterprise pass",
+            "deploy/update/migration-apps.json")
+    child = '''import importlib.util, json, sys
+from pathlib import Path
+script, source_root, inputs_path = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("gate", script)
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+data = gate.document(inputs_path)
+try:
+    result = gate._run_enterprise_gate(source_root, data["paths"], data["mapping"], data["registry"])
+except gate.GateError as exc:
+    print(f"update-safety: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+print(json.dumps(result, sort_keys=True))
+'''
+    env = {
+        **os.environ,
+        "DJANGO_SETTINGS_MODULE": "tfc.settings.settings",
+        "ENV_TYPE": "local",
+        "EE_LICENSE_KEY": "update-safety-gate-placeholder",
+        "EE_LICENSE_PUBLIC_KEY": "",
+        "EE_LICENSE_PUBLIC_KEYS": "",
+        "CLOUD_DEPLOYMENT": "",
+        "CLOUD_DEPLOYMENT_SECRET": "",
+        "FUTUREAGI_CLOUD_API_KEY": "",
+        "FUTURE_AGI_TELEMETRY_DISABLED": "true",
+        "FUTURE_AGI_TELEMETRY_URL": "http://127.0.0.1:9",
+        "FUTURE_AGI_LICENSE_URL": "http://127.0.0.1:9",
+        "SENTRY_ENABLED": "false",
+        "SENTRY_DSN": "",
+        "LITELLM_MODE": "PRODUCTION",
+        "NO_STARTUP_DB_MUTATIONS": "true",
+        "FI_SKIP_CH25_MIGRATION": "1",
+    }
+    with tempfile.TemporaryDirectory(prefix="update-safety-ee-") as temporary:
+        inputs = Path(temporary) / "inputs.json"
+        inputs.write_text(json.dumps({"mapping": mapping, "registry": registry, "paths": list(paths)}))
+        try:
+            process = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", child, str(Path(__file__).resolve()), str(root), str(inputs)],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=180,
+            )
+        except subprocess.SubprocessError as exc:
+            raise GateError(f"enterprise migration gate pass did not run: {exc}") from exc
+    if process.returncode != 0:
+        detail = process.stderr.strip() or process.stdout.strip() or f"exit status {process.returncode}"
+        raise GateError(f"enterprise migration gate pass failed: {detail}")
+    try:
+        payload = json.loads(process.stdout)
+    except (ValueError, TypeError) as exc:
+        raise GateError("enterprise migration gate pass did not produce valid JSON verification output; "
+                        "update scripts/check_update_safety.py") from exc
+    require(isinstance(payload, dict) and payload.get("enterprise_inventory_loaded") is True,
+            "enterprise migration gate pass did not verify enterprise inventory load",
+            "scripts/check_update_safety.py")
+    loaded_ee = payload.get("ee_labels")
+    require(isinstance(loaded_ee, list) and set(expected_ee).issubset(loaded_ee),
+            f"enterprise migration gate pass did not load expected enterprise apps {expected_ee}",
+            "tfc/settings/settings.py and deploy/update/migration-apps.json")
+    require(payload.get("linted_paths") == list(paths),
+            "enterprise migration gate pass did not lint all enterprise migration paths",
+            "scripts/check_update_safety.py")
+    rehearsals = payload.get("rehearsals")
+    require(isinstance(rehearsals, list),
+            "enterprise migration gate pass returned invalid rehearsal requirements",
+            "scripts/check_update_safety.py")
+    return rehearsals
+
+
+def oss_django_gate(root, paths, mapping, registry):
     sys.path.insert(0, str(root / "futureagi"))
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "tfc.settings.settings")
     import django
@@ -1132,6 +1255,13 @@ def django_gate(root, paths, mapping, registry):
     check_migration_layout(apps, loader, settings, mapping)
     check_registry_models(apps, registry, mapping)
     return lint_migrations(loader, paths, root, registry, mapping)
+
+
+def django_gate(root, paths, mapping, registry):
+    rehearsals = oss_django_gate(root, paths, mapping, registry)
+    ee_paths = enterprise_migration_paths(paths, mapping)
+    rehearsals += enterprise_django_gate(root, ee_paths, mapping, registry)
+    return rehearsals
 
 
 def calibrate_releases(root):

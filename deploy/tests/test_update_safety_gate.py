@@ -1266,5 +1266,184 @@ class DeclarationTests(unittest.TestCase):
         self.assertFalse(gate.migration_path("futureagi/new/migrations/__init__.py"))
 
 
+class EnterprisePassTests(unittest.TestCase):
+    def fake_apps(self, configs):
+        return type("Apps", (), {"get_app_configs": staticmethod(lambda: list(configs))})()
+
+    def make_mapping(self):
+        return {
+            "schema_version": 1,
+            "apps": [
+                {
+                    "label": "accounts",
+                    "module": "accounts",
+                    "source_root": "accounts",
+                    "location": "backend",
+                    "condition": "always",
+                    "migrations": True,
+                },
+                {
+                    "label": "falcon_ai",
+                    "module": "ee.falcon_ai",
+                    "source_root": "ee/falcon_ai",
+                    "location": "backend",
+                    "condition": "unsupported_ee",
+                    "migrations": True,
+                },
+            ],
+        }
+
+    def test_enterprise_migration_paths_selects_only_unsupported_ee_migrations(self):
+        mapping = gate.document(ROOT / "deploy/update/migration-apps.json")
+        paths = [
+            "futureagi/tracer/migrations/0001_initial.py",
+            "futureagi/ee/usage/migrations/0001_initial.py",
+            "futureagi/ee/falcon_ai/migrations/0010_add_index.py",
+        ]
+        self.assertEqual(
+            gate.enterprise_migration_paths(paths, mapping),
+            ["futureagi/ee/falcon_ai/migrations/0010_add_index.py"],
+        )
+
+    def test_check_migration_layout_allows_enterprise_apps_only_in_enterprise_pass(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory(prefix="gate-ee-layout-") as temporary:
+            root = Path(temporary)
+            (root / "accounts/migrations").mkdir(parents=True)
+            (root / "ee/falcon_ai/migrations").mkdir(parents=True)
+            mapping = self.make_mapping()
+            settings = SimpleNamespace(MIGRATION_MODULES={})
+            accounts_cfg = SimpleNamespace(
+                label="accounts",
+                name="accounts",
+                path=str(root / "accounts"),
+            )
+            falcon_cfg = SimpleNamespace(
+                label="falcon_ai",
+                name="ee.falcon_ai",
+                path=str(root / "ee/falcon_ai"),
+            )
+            oss_loader = SimpleNamespace(migrated_apps={"accounts"}, disk_migrations={})
+            ee_loader = SimpleNamespace(
+                migrated_apps={"accounts", "falcon_ai"}, disk_migrations={}
+            )
+
+            gate.check_migration_layout(self.fake_apps([accounts_cfg]), oss_loader, settings, mapping)
+            with self.assertRaisesRegex(gate.GateError, "not a supported OSS app"):
+                gate.check_migration_layout(
+                    self.fake_apps([accounts_cfg, falcon_cfg]), ee_loader, settings, mapping
+                )
+            with self.assertRaisesRegex(gate.GateError, "enterprise app falcon_ai"):
+                gate.check_migration_layout(
+                    self.fake_apps([accounts_cfg]),
+                    oss_loader,
+                    settings,
+                    mapping,
+                    allow_unsupported_ee=True,
+                )
+            gate.check_migration_layout(
+                self.fake_apps([accounts_cfg, falcon_cfg]),
+                ee_loader,
+                settings,
+                mapping,
+                allow_unsupported_ee=True,
+            )
+
+    def test_django_gate_runs_oss_and_enterprise_passes_and_merges_rehearsals(self):
+        from unittest.mock import patch
+
+        mapping = gate.document(ROOT / "deploy/update/migration-apps.json")
+        reg = gate.document(ROOT / "deploy/update/high-volume-tables.json")
+        paths = [
+            "futureagi/tracer/migrations/0099_x.py",
+            "futureagi/ee/falcon_ai/migrations/0010_y.py",
+        ]
+        oss_hit = [{"path": paths[0], "tables": [], "risk_classes": ["data_migration"], "large_volume_rehearsal": True}]
+        ee_hit = [{"path": paths[1], "tables": [], "risk_classes": ["data_migration"], "large_volume_rehearsal": True}]
+        with patch.object(gate, "oss_django_gate", return_value=list(oss_hit)) as oss_mock, \
+                patch.object(gate, "enterprise_django_gate", return_value=list(ee_hit)) as ee_mock:
+            combined = gate.django_gate(ROOT, paths, mapping, reg)
+        self.assertEqual(combined, oss_hit + ee_hit)
+        oss_mock.assert_called_once_with(ROOT, paths, mapping, reg)
+        ee_mock.assert_called_once_with(ROOT, [paths[1]], mapping, reg)
+
+    def test_enterprise_pass_isolates_cloud_network_and_verifies_execution(self):
+        from unittest.mock import patch
+
+        mapping = gate.document(ROOT / "deploy/update/migration-apps.json")
+        reg = gate.document(ROOT / "deploy/update/high-volume-tables.json")
+        ee_path = "futureagi/ee/falcon_ai/migrations/0010_add.py"
+        expected_rehearsal = {
+            "path": ee_path,
+            "tables": [],
+            "risk_classes": ["data_migration"],
+            "large_volume_rehearsal": True,
+        }
+        payload = {
+            "enterprise_inventory_loaded": True,
+            "ee_labels": ["falcon_ai"],
+            "linted_paths": [ee_path],
+            "rehearsals": [expected_rehearsal],
+        }
+        completed = subprocess.CompletedProcess(
+            args=[sys.executable],
+            returncode=0,
+            stdout=json.dumps(payload),
+            stderr="",
+        )
+        with patch.object(subprocess, "run", return_value=completed) as run_mock:
+            result = gate.enterprise_django_gate(ROOT, [ee_path], mapping, reg)
+        self.assertEqual(result, [expected_rehearsal])
+        kwargs = run_mock.call_args.kwargs
+        env = kwargs["env"]
+        self.assertEqual(env["DJANGO_SETTINGS_MODULE"], "tfc.settings.settings")
+        self.assertEqual(env["CLOUD_DEPLOYMENT"], "")
+        self.assertEqual(env["CLOUD_DEPLOYMENT_SECRET"], "")
+        self.assertEqual(env["FUTUREAGI_CLOUD_API_KEY"], "")
+        self.assertEqual(env["FUTURE_AGI_TELEMETRY_DISABLED"], "true")
+        self.assertEqual(env["FUTURE_AGI_TELEMETRY_URL"], "http://127.0.0.1:9")
+        self.assertEqual(env["FUTURE_AGI_LICENSE_URL"], "http://127.0.0.1:9")
+        self.assertEqual(env["SENTRY_ENABLED"], "false")
+        self.assertEqual(env["EE_LICENSE_PUBLIC_KEY"], "")
+        self.assertEqual(env["EE_LICENSE_PUBLIC_KEYS"], "")
+
+    def test_enterprise_pass_fails_closed_when_it_does_not_run_or_skips(self):
+        from unittest.mock import patch
+
+        mapping = gate.document(ROOT / "deploy/update/migration-apps.json")
+        reg = gate.document(ROOT / "deploy/update/high-volume-tables.json")
+        ee_path = "futureagi/ee/falcon_ai/migrations/0010_add.py"
+
+        bad_responses = [
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="update-safety: missing declaration"),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr=""),
+            subprocess.CompletedProcess(args=[], returncode=0, stdout="not-json", stderr=""),
+            subprocess.CompletedProcess(
+                args=[], returncode=0,
+                stdout=json.dumps({"enterprise_inventory_loaded": False, "ee_labels": ["falcon_ai"], "linted_paths": [ee_path], "rehearsals": []}),
+                stderr="",
+            ),
+            subprocess.CompletedProcess(
+                args=[], returncode=0,
+                stdout=json.dumps({"enterprise_inventory_loaded": True, "ee_labels": [], "linted_paths": [ee_path], "rehearsals": []}),
+                stderr="",
+            ),
+            subprocess.CompletedProcess(
+                args=[], returncode=0,
+                stdout=json.dumps({"enterprise_inventory_loaded": True, "ee_labels": ["falcon_ai"], "linted_paths": [], "rehearsals": []}),
+                stderr="",
+            ),
+        ]
+        for proc in bad_responses:
+            with self.subTest(proc=proc), patch.object(subprocess, "run", return_value=proc):
+                with self.assertRaises(gate.GateError):
+                    gate.enterprise_django_gate(ROOT, [ee_path], mapping, reg)
+
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("python", 180)):
+            with self.assertRaises(gate.GateError):
+                gate.enterprise_django_gate(ROOT, [ee_path], mapping, reg)
+
+
 if __name__ == "__main__":
     unittest.main()

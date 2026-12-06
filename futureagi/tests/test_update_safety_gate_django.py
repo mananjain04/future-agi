@@ -1519,6 +1519,64 @@ gate.django_gate(root,[],gate.document(root/"deploy/update/migration-apps.json")
         )
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
 
+    def test_enterprise_pass_lints_real_falcon_ai_migrations_in_separate_process(self):
+        runner = """import sys
+sys.path.insert(0,sys.argv[1])
+import importlib.util
+from pathlib import Path
+root=Path(sys.argv[2]); path=sys.argv[3]
+spec=importlib.util.spec_from_file_location("gate",root/"scripts/check_update_safety.py")
+gate=importlib.util.module_from_spec(spec);spec.loader.exec_module(gate)
+gate.django_gate(root,[path],gate.document(root/"deploy/update/migration-apps.json"),gate.document(root/"deploy/update/high-volume-tables.json"))
+"""
+        env = {
+            **os.environ,
+            "DJANGO_SETTINGS_MODULE": "tfc.settings.settings",
+            "EE_LICENSE_KEY": "",
+            "ENV_TYPE": "local",
+            "LITELLM_MODE": "PRODUCTION",
+            "NO_STARTUP_DB_MUTATIONS": "true",
+            "FI_SKIP_CH25_MIGRATION": "1",
+        }
+
+        safe = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                runner,
+                str(ROOT / "futureagi"),
+                str(ROOT),
+                "futureagi/ee/falcon_ai/migrations/0006_add_context_compaction.py",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(safe.returncode, 0, safe.stdout + safe.stderr)
+
+        risky = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                runner,
+                str(ROOT / "futureagi"),
+                str(ROOT),
+                "futureagi/ee/falcon_ai/migrations/0009_resync_builtin_skills.py",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertNotEqual(risky.returncode, 0, risky.stdout + risky.stderr)
+        self.assertIn("data_migration", risky.stdout + risky.stderr)
+        self.assertIn("0009_resync_builtin_skills.py", risky.stdout + risky.stderr)
+
 
 if __name__ == "__main__":
     # Local fixture invocation explicitly names TestLoaderFixtures. Running this
