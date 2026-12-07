@@ -971,8 +971,8 @@ Distributed's `backend` read them too.
     [[part.section.row]]
     keys = ["INTERNAL_API_SECRET"]
     default = "empty"
-    setups = ["D", "H"]
-    text = "Bearer the runner uses to report results to the platform."
+    setups = ["S", "D", "H"]
+    text = "Shared bearer secret authenticating internal service requests to the API (`app` in Standalone, `backend` in Distributed and Helm): `worker-simulation-runner` and hosted sandboxes reporting simulation results, LiveKit worker callbacks, and internal trace grouping and investigation endpoints. Empty disables `INTERNAL_API_SECRET` bearer authentication; LiveKit worker callbacks refuse requests while it is empty."
 
     [[part.section.row]]
     keys = ["LIVEKIT_OUTBOUND_TRUNK_ID"]
