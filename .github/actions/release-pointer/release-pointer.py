@@ -179,7 +179,7 @@ def _refuse_release_line_if_named(event: str, head: str, base: str, ref: str, re
             f"(target base {base or 'unset'})."
         )
     tag = _tag_from_inputs(event, head, ref, ref_name)
-    if tag and RELEASE_TAG.fullmatch(tag):
+    if event != "push" and tag and RELEASE_TAG.fullmatch(tag):
         raise PointerError(
             f"Release-named tag {tag} cannot pair its satellites by ref name."
         )
@@ -207,7 +207,8 @@ def derive(
     _refuse_release_line_if_named(event, head, base, ref, ref_name)
     release_into_main = event == "pull_request" and is_release_head(head) and base == "main"
     branch = _branch_from_inputs(head, ref, ref_name)
-    if not release_into_main and (event == "pull_request" or (event in ("workflow_dispatch", "push") and branch not in TRUNK_BRANCHES)):
+    is_tag_push = event == "push" and ref.startswith("refs/tags/")
+    if not release_into_main and not is_tag_push and (event == "pull_request" or (event in ("workflow_dispatch", "push") and branch not in TRUNK_BRANCHES)):
         commit_sha = _candidate_head_commit(repo, event, tested, head_sha, fetch=fetch)
         if commit_sha:
             lines = release_line_heads(repo, fetch=fetch, probe=release_lines)

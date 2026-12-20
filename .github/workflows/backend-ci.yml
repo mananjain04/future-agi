@@ -120,7 +120,7 @@ env:
   AGENTIC_EVAL_SPLITS: "2"
   # pytest.ini's addopts -m, which a command-line -m replaces. Each shard
   # adds its suite's term (futureagi/.ci/test_backend_ci_output.py pins this).
-  PYTEST_MARKERS: "not live_llm and not e2e and not vapi and not phone and not benchmark and not stress and not multiworker and not attachment_load"
+  PYTEST_MARKERS: "not live_llm and not e2e and not vapi and not phone and not benchmark and not stress and not multiworker and not attachment_load and not chat_load"
 
 jobs:
   queue-pool:
@@ -437,7 +437,9 @@ jobs:
           python3 -I "$copy" "${args[@]}"
       - name: Refuse release-line pairing by name
         # Hold release/vX.Y, release-named tag, and commit-alias refusals even
-        # when the planner selects zero backend test suites.
+        # when the planner selects zero backend test suites, while letting the
+        # release-images tag certification gate (scope: full) run.
+        if: ${{ !(github.workflow == 'release-images' && inputs.scope == 'full' && startsWith(github.ref, 'refs/tags/v')) }}
         env:
           HEAD: ${{ github.head_ref }}
           BASE: ${{ github.base_ref || steps.queue.outputs.target }}
@@ -582,6 +584,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
         run: |
           base=$(bash ../scripts/update-safety-base.sh)
           git rev-parse --verify "${base}^{commit}"
@@ -1016,7 +1019,7 @@ jobs:
         # Empty unless this is a release-please pull request into main; then
         # EE pairs only with the release train's pointer (checkout-ee).
         id: release-pointer
-        if: env.IS_INTERNAL_RUN == 'true'
+        if: env.IS_INTERNAL_RUN == 'true' && !(github.workflow == 'release-images' && inputs.scope == 'full' && startsWith(github.ref, 'refs/tags/v'))
         working-directory: .
         env:
           HEAD: ${{ github.head_ref }}
@@ -1631,7 +1634,7 @@ jobs:
         # Empty unless this is a release-please pull request into main; then
         # EE pairs only with the release train's pointer (checkout-ee).
         id: release-pointer
-        if: env.IS_INTERNAL_RUN == 'true'
+        if: env.IS_INTERNAL_RUN == 'true' && !(github.workflow == 'release-images' && inputs.scope == 'full' && startsWith(github.ref, 'refs/tags/v'))
         working-directory: .
         env:
           HEAD: ${{ github.head_ref }}
@@ -1777,7 +1780,7 @@ jobs:
         # Empty unless this is a release-please pull request into main; then
         # EE pairs only with the release train's pointer (checkout-ee).
         id: release-pointer
-        if: env.IS_INTERNAL_RUN == 'true'
+        if: env.IS_INTERNAL_RUN == 'true' && !(github.workflow == 'release-images' && inputs.scope == 'full' && startsWith(github.ref, 'refs/tags/v'))
         working-directory: .
         env:
           HEAD: ${{ github.head_ref }}

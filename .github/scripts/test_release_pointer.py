@@ -225,7 +225,7 @@ class DeriveTests(unittest.TestCase):
         git(fixture.origin, "checkout", "-q", "-b", "release/v1.67", fixture.released)
         line_tip = commit(fixture.origin, "release-line-tip")
         git(fixture.origin, "checkout", "-q", "-b", "alias-branch", line_tip)
-        pr_merge = merge(fixture.origin, fixture.branches["dev"] if hasattr(fixture, "branches") else fixture.released, line_tip, "Merge alias")
+        pr_merge = merge(fixture.origin, fixture.released, line_tip, "Merge alias")
 
         # Pull request from alias branch via PR_HEAD_SHA
         with self.assertRaisesRegex(pointer.PointerError, "points at release line release/v1\\.67"):
@@ -271,6 +271,26 @@ class DeriveTests(unittest.TestCase):
         for wf in ("backend-ci.yml", "e2e-ci.yml", "api-contracts.yml"):
             text = (repo_root / ".github/workflows" / wf).read_text(encoding="utf-8")
             self.assertIn("Refuse release-line pairing by name", text, wf)
+
+    def test_tag_push_release_certification_returns_empty_pointer(self):
+        fixture = Fixture(self.root)
+        git(fixture.origin, "checkout", "-q", "-b", "release/v1.68", fixture.released)
+        tag_tip = commit(fixture.origin, "release-tag-tip")
+        for tag in ("v1.68.0", "v1.68.1", "v1.68.0-rc.1"):
+            with self.subTest(tag=tag):
+                derived = pointer.derive(
+                    fixture.origin, "push", "", "", tag_tip,
+                    ref=f"refs/tags/{tag}", ref_name=tag, fetch=False,
+                )
+                self.assertEqual(derived, "")
+        with self.assertRaisesRegex(pointer.PointerError, "cannot pair its satellites"):
+            pointer.derive(
+                fixture.origin, "workflow_dispatch", "", "", tag_tip,
+                ref="refs/tags/v1.68.0", ref_name="v1.68.0", fetch=False,
+            )
+        backend_ci = (Path(__file__).resolve().parents[2] / ".github/workflows/backend-ci.yml").read_text(encoding="utf-8")
+        guard_skip = "!(github.workflow == 'release-images' && inputs.scope == 'full' && startsWith(github.ref, 'refs/tags/v'))"
+        self.assertGreaterEqual(backend_ci.count(guard_skip), 4)
 
 
 class MainTests(unittest.TestCase):
