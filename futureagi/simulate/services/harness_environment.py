@@ -2408,7 +2408,6 @@ def _container_image_provenance(job: HostedHarnessJob) -> dict[str, Any] | None:
     from simulate.models import HarnessEnvironmentRelease
     from simulate.services.harness_designs import is_design
     from simulate.services.harness_releases import (
-        _visible,
         composition_of,
         container_image_provenance,
     )
@@ -2426,11 +2425,19 @@ def _container_image_provenance(job: HostedHarnessJob) -> dict[str, Any] | None:
 
     composition = composition_of(job)
     if composition is not None:
+        from simulate.services.harness_credentials import ANY_WORKSPACE
+        from simulate.services.harness_releases import _usable
+
+        ws_scope = job.workspace if job.workspace is not None else ANY_WORKSPACE
         for entry in reversed(composition.get("environment") or []):
             digest = entry.get("digest") if isinstance(entry, dict) else None
             if not digest:
                 continue
-            release = _visible(HarnessEnvironmentRelease, job.organization, digest)
+            release = (
+                _usable(HarnessEnvironmentRelease, job.organization, ws_scope)
+                .filter(digest=digest)
+                .first()
+            )
             if release is None:
                 continue
             provenance = container_image_provenance(release.manifest)
@@ -2447,7 +2454,6 @@ def _composition_section(job: HostedHarnessJob) -> dict[str, Any] | None:
         HarnessSuiteRelease,
     )
     from simulate.services.harness_releases import (
-        _visible,
         composition_of,
         scenario_origin,
     )
@@ -2457,21 +2463,31 @@ def _composition_section(job: HostedHarnessJob) -> dict[str, Any] | None:
         return None
     # A copy made for RL "train my whole agent" has no agent of ours bound: the trainer's agent is
     # outside. It still has its releases and tasks to show.
+    from simulate.services.harness_credentials import ANY_WORKSPACE
+    from simulate.services.harness_releases import _usable
+
+    ws_scope = job.workspace if job.workspace is not None else ANY_WORKSPACE
     binding = composition.get("binding") or {}
-    suite = _visible(
-        HarnessSuiteRelease, job.organization, composition["suite"]["digest"]
+    suite = (
+        _usable(HarnessSuiteRelease, job.organization, ws_scope)
+        .filter(digest=composition["suite"]["digest"])
+        .first()
     )
     manifest = suite.manifest if suite is not None else {}
     profile = manifest.get("policy_profile") or {}
-    environment = _visible(
-        HarnessEnvironmentRelease,
-        job.organization,
-        composition["environment"][-1]["digest"],
+    environment = (
+        _usable(HarnessEnvironmentRelease, job.organization, ws_scope)
+        .filter(digest=composition["environment"][-1]["digest"])
+        .first()
     )
     scored = profile.get("scored_agent_rules") or {}
     agent = binding.get("agent") or {}
     version = (
-        AgentVersion.no_workspace_objects.filter(id=agent["agent_version_id"])
+        AgentVersion.no_workspace_objects.filter(
+            id=agent["agent_version_id"],
+            organization_id=job.organization_id,
+            deleted=False,
+        )
         .select_related("agent_definition")
         .first()
         if agent.get("agent_version_id")

@@ -600,7 +600,7 @@ def _workspace_scope(workspace):
     org's workspace-less rows, any other workspace sees only its own.
     """
     if workspace is None:
-        return Q()
+        return Q(pk__in=[])
     if getattr(workspace, "is_default", False):
         return (
             Q(workspace=workspace)

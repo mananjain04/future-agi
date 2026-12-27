@@ -2606,6 +2606,8 @@ def test_selected_evals_hides_inaccessible_template_from_detail(
 @pytest.mark.django_db
 def test_held_back_from_includes_coding_agent_mcp_reader(environment):
     from types import SimpleNamespace
+    from unittest.mock import patch
+
     from simulate.selectors.held_back import CODING_AGENT_TOOL_GROUPS
     from simulate.views.harness_environment import _held_back_from
 

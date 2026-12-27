@@ -2387,37 +2387,25 @@ class TestSimulationAnalyticsEvalNameAverages:
 class TestSDKAnalyticsAccessRules:
     """SDK simulation analytics/runs/metrics enforce workspace and template visibility."""
 
-    @pytest.mark.parametrize(
-        "url",
-        [
-            "/sdk/v1/simulate/metrics/",
-            "/sdk/v1/simulate/runs/",
-            "/sdk/v1/simulate/analytics/",
-        ],
-    )
+    @pytest.mark.parametrize("url", [METRICS_URL, RUNS_URL, ANALYTICS_URL])
     def test_run_test_name_queries_respect_workspace_scope(
         self, organization, user, url
     ):
-        client_a, _ = _create_workspace_member_client(
+        _ws_a, client_a = _create_workspace_member_client(
             organization, user, "SDK Scope A", "sdk_scope_a"
         )
-        _, ws_b = _create_workspace_member_client(
+        ws_b, _client_b = _create_workspace_member_client(
             organization, user, "SDK Scope B", "sdk_scope_b"
         )
-        agent_b = AgentDefinition.objects.create(
-            agent_name="WS B Agent",
-            organization=organization,
-            workspace=ws_b,
-        )
-        run_test_b = RunTest.objects.create(
+        run_test_b = RunTest.no_workspace_objects.create(
             name="shared-run-test-name",
-            agent_definition=agent_b,
+            description="WS B run",
             organization=organization,
             workspace=ws_b,
         )
-        TestExecution.objects.create(
+        TestExecution.no_workspace_objects.create(
             run_test=run_test_b,
-            status=TestExecution.ExecutionStatus.COMPLETED,
+            status="completed",
         )
 
         resp = client_a.get(url, {"run_test_name": "shared-run-test-name"})
@@ -2426,49 +2414,48 @@ class TestSDKAnalyticsAccessRules:
     def test_hidden_eval_template_excluded_from_sdk_eval_outputs(
         self, organization, user
     ):
-        client_a, ws_a = _create_workspace_member_client(
+        ws_a, client_a = _create_workspace_member_client(
             organization, user, "SDK Vis A", "sdk_vis_a"
         )
-        _, ws_b = _create_workspace_member_client(
+        ws_b, _client_b = _create_workspace_member_client(
             organization, user, "SDK Vis B", "sdk_vis_b"
         )
-        agent_a = AgentDefinition.objects.create(
-            agent_name="WS A Agent",
-            organization=organization,
-            workspace=ws_a,
-        )
-        run_test_a = RunTest.objects.create(
+        run_test_a = RunTest.no_workspace_objects.create(
             name="vis-run-test",
-            agent_definition=agent_a,
+            description="WS A run",
             organization=organization,
             workspace=ws_a,
         )
-        scenario_a = Scenario.objects.create(
+        scenario_a = Scenarios.no_workspace_objects.create(
             name="Vis Scenario",
-            agent_definition=agent_a,
+            description="Scenario for visibility test",
+            source="test source",
+            scenario_type=Scenarios.ScenarioTypes.DATASET,
             organization=organization,
             workspace=ws_a,
         )
-        execution = TestExecution.objects.create(
+        execution = TestExecution.no_workspace_objects.create(
             run_test=run_test_a,
-            status=TestExecution.ExecutionStatus.COMPLETED,
+            status="completed",
         )
-        visible_tpl = EvalTemplate.objects.create(
+        visible_tpl = EvalTemplate.no_workspace_objects.create(
             name="VisibleEval",
             config={"output": "Pass/Fail"},
+            output_type_normalized="pass_fail",
             organization=organization,
             workspace=ws_a,
         )
-        hidden_tpl = EvalTemplate.objects.create(
+        hidden_tpl = EvalTemplate.no_workspace_objects.create(
             name="SecretOtherWorkspaceEval",
             config={"output": "Pass/Fail"},
+            output_type_normalized="pass_fail",
             organization=organization,
             workspace=ws_b,
         )
-        SimulateEvalConfig.objects.create(
+        visible_cfg = SimulateEvalConfig.objects.create(
             run_test=run_test_a, eval_template=visible_tpl, name="VisibleEval"
         )
-        SimulateEvalConfig.objects.create(
+        hidden_cfg = SimulateEvalConfig.objects.create(
             run_test=run_test_a,
             eval_template=hidden_tpl,
             name="SecretOtherWorkspaceEval",
@@ -2476,28 +2463,32 @@ class TestSDKAnalyticsAccessRules:
         call = CallExecution.objects.create(
             test_execution=execution,
             scenario=scenario_a,
-            status=CallExecution.CallStatus.COMPLETED,
+            status="completed",
             eval_outputs={
-                "VisibleEval": {"score": 1.0, "result": "Passed"},
-                "SecretOtherWorkspaceEval": {"score": 0.0, "result": "Failed"},
+                str(visible_cfg.id): {
+                    "name": "VisibleEval",
+                    "status": "completed",
+                    "output_type": "Pass/Fail",
+                    "output": "Passed",
+                },
+                str(hidden_cfg.id): {
+                    "name": "SecretOtherWorkspaceEval",
+                    "status": "completed",
+                    "output_type": "Pass/Fail",
+                    "output": "Failed",
+                },
             },
         )
 
-        runs_resp = client_a.get(
-            "/sdk/v1/simulate/runs/", {"execution_id": str(execution.id)}
-        )
+        runs_resp = client_a.get(RUNS_URL, {"execution_id": str(execution.id)})
         assert runs_resp.status_code == status.HTTP_200_OK
         run_result = runs_resp.json()["result"]
-        assert [t["template_name"] for t in run_result["eval_results"]] == [
-            "VisibleEval"
-        ]
+        assert [t["name"] for t in run_result["eval_results"]] == ["VisibleEval"]
         call_outputs = run_result["call_results"]["results"][0]["eval_outputs"]
-        assert list(call_outputs.keys()) == ["VisibleEval"]
+        assert list(call_outputs.keys()) == [str(visible_cfg.id)]
 
-        detail_resp = client_a.get(
-            "/sdk/v1/simulate/runs/", {"call_execution_id": str(call.id)}
-        )
+        detail_resp = client_a.get(RUNS_URL, {"call_execution_id": str(call.id)})
         assert detail_resp.status_code == status.HTTP_200_OK
         assert list(detail_resp.json()["result"]["eval_outputs"].keys()) == [
-            "VisibleEval"
+            str(visible_cfg.id)
         ]

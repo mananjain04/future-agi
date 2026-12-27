@@ -629,14 +629,21 @@ class HarnessEnvironmentViewSet(HarnessStartingRecordsMixin, viewsets.ViewSet):
         # read (the composition it produces is the environment that gets listed). Neither
         # takes an environment action: neither has an agent to run or evaluate. Without
         # adaptations, an adaptation in review is listed until it's done; see LISTED.
-        jobs = (
-            scope_jobs(
-                environment_jobs().filter(organization=request_organization(request)),
-                request,
+        from simulate.selectors.agent_environments import listed_environment_jobs
+        from simulate.views.scoping import request_read_scope
+
+        scope = request_read_scope(request)
+        if scope is None:
+            return environment_jobs().none()
+        organization, workspace_filter = scope
+        if adaptations:
+            jobs = environment_jobs().filter(organization=organization).filter(
+                workspace_filter
             )
-            if adaptations
-            else listed_environments(request)
-        )
+        else:
+            jobs = listed_environment_jobs().filter(organization=organization).filter(
+                workspace_filter
+            )
         if not designs:
             from simulate.services.harness_designs import DESIGN_JOBS
 
