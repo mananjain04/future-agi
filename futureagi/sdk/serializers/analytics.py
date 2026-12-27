@@ -205,6 +205,11 @@ class CallRunDetailSerializer(serializers.ModelSerializer):
     def get_eval_outputs(self, obj):
         eval_outputs = obj.eval_outputs or {}
         eval_names = self.context.get("eval_names")
+        visible_eval_names = self.context.get("visible_eval_names")
+        if visible_eval_names is not None:
+            eval_outputs = _filter_eval_outputs_by_name(
+                eval_outputs, visible_eval_names
+            )
         if eval_names:
             return _filter_eval_outputs_by_name(eval_outputs, eval_names)
         return eval_outputs
@@ -242,6 +247,11 @@ class CallRunSummarySerializer(serializers.ModelSerializer):
     def get_eval_outputs(self, obj):
         eval_outputs = obj.eval_outputs or {}
         eval_names = self.context.get("eval_names")
+        visible_eval_names = self.context.get("visible_eval_names")
+        if visible_eval_names is not None:
+            eval_outputs = _filter_eval_outputs_by_name(
+                eval_outputs, visible_eval_names
+            )
         if eval_names:
             return _filter_eval_outputs_by_name(eval_outputs, eval_names)
         return eval_outputs

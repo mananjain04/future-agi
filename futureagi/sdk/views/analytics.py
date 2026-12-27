@@ -94,6 +94,55 @@ def _compute_latency_percentiles_sql(execution_id):
     }
 
 
+def _visible_eval_configs_for_request(
+    request, run_test, organization, eval_names=None
+):
+    """Return ``(visible_configs, visible_eval_names)`` for ``run_test`` under
+    the caller's organization, workspace, and EvalTemplate visibility rules.
+    """
+    from model_hub.utils.eval_template_visibility import visible_eval_template_ids
+    from simulate.utils.test_execution_utils import (
+        eval_template_visible_to_organization,
+    )
+
+    configs = _get_eval_configs_with_template(run_test)
+    if eval_names:
+        configs = configs.filter(name__in=eval_names)
+    org_configs = [
+        config
+        for config in configs
+        if eval_template_visible_to_organization(
+            config.eval_template, organization.id
+        )
+    ]
+    user = getattr(request, "user", None)
+    has_global_access = bool(
+        hasattr(user, "has_global_workspace_access")
+        and user.has_global_workspace_access(organization)
+    )
+    visible_ids = visible_eval_template_ids(
+        [
+            config.eval_template_id
+            for config in org_configs
+            if getattr(config, "eval_template_id", None)
+        ],
+        organization.id,
+        getattr(request, "workspace", None),
+        has_global_workspace_access=has_global_access,
+        include_deleted=True,
+        include_legacy_org_level=True,
+    )
+    visible_configs = [
+        config
+        for config in org_configs
+        if str(getattr(config, "eval_template_id", "")) in visible_ids
+    ]
+    visible_names = {
+        str(config.name) for config in visible_configs if getattr(config, "name", None)
+    }
+    return visible_configs, visible_names
+
+
 def _get_scoped_execution(request, execution_id, organization):
     """Return one user-visible, non-deleted execution in the request's organization and workspace."""
     return (
@@ -215,7 +264,10 @@ class SimulationMetricsView(APIView):
 
     def _handle_run_test(self, request, run_test_name, organization):
         run_tests = RunTest.objects.filter(
-            name=run_test_name, organization=organization
+            run_test_workspace_filter(request),
+            name=run_test_name,
+            organization=organization,
+            deleted=False,
         )
         if not run_tests.exists():
             return self._gm.not_found(get_error_message("ANALYTICS_RUN_TEST_NOT_FOUND"))
@@ -390,7 +442,16 @@ class SimulationRunsView(APIView):
                 get_error_message("ANALYTICS_CALL_EXECUTION_NOT_FOUND")
             )
 
-        output = CallRunDetailSerializer(call, context={"eval_names": eval_names}).data
+        _, visible_eval_names = _visible_eval_configs_for_request(
+            request, call.test_execution.run_test, organization, eval_names
+        )
+        output = CallRunDetailSerializer(
+            call,
+            context={
+                "eval_names": eval_names,
+                "visible_eval_names": visible_eval_names,
+            },
+        ).data
         return self._gm.success_response(output)
 
     def _handle_execution_detail(
@@ -405,10 +466,10 @@ class SimulationRunsView(APIView):
 
         run_test = execution.run_test
 
-        # Compute eval summary
-        eval_configs = _get_eval_configs_with_template(run_test)
-        if eval_names:
-            eval_configs = eval_configs.filter(name__in=eval_names)
+        # Compute eval summary using visible EvalTemplates only
+        eval_configs, visible_eval_names = _visible_eval_configs_for_request(
+            request, run_test, organization, eval_names
+        )
 
         completed_calls = _get_completed_call_executions(run_test, execution_id)
         template_stats = _build_template_statistics(eval_configs, completed_calls)
@@ -425,7 +486,12 @@ class SimulationRunsView(APIView):
         paginated_calls = paginator.paginate_queryset(call_executions, request)
 
         call_results_output = CallRunSummarySerializer(
-            paginated_calls, many=True, context={"eval_names": eval_names}
+            paginated_calls,
+            many=True,
+            context={
+                "eval_names": eval_names,
+                "visible_eval_names": visible_eval_names,
+            },
         ).data
 
         paginated_response = paginator.get_paginated_response(call_results_output)
@@ -452,7 +518,10 @@ class SimulationRunsView(APIView):
         self, request, run_test_name, organization, eval_names
     ):
         run_tests = RunTest.objects.filter(
-            name=run_test_name, organization=organization
+            run_test_workspace_filter(request),
+            name=run_test_name,
+            organization=organization,
+            deleted=False,
         )
         if not run_tests.exists():
             return self._gm.not_found(get_error_message("ANALYTICS_RUN_TEST_NOT_FOUND"))
@@ -471,9 +540,9 @@ class SimulationRunsView(APIView):
         eval_results_map = {}
         for execution in paginated_executions:
             run_test = execution.run_test
-            eval_configs = _get_eval_configs_with_template(run_test)
-            if eval_names:
-                eval_configs = eval_configs.filter(name__in=eval_names)
+            eval_configs, _ = _visible_eval_configs_for_request(
+                request, run_test, organization, eval_names
+            )
 
             completed_calls = _get_completed_call_executions(
                 run_test, str(execution.id)
@@ -576,7 +645,7 @@ class SimulationAnalyticsView(APIView):
                 )
 
             return self._handle_run_test(
-                run_test_name, organization, eval_names, include_summary
+                request, run_test_name, organization, eval_names, include_summary
             )
 
         except Exception:
@@ -595,13 +664,18 @@ class SimulationAnalyticsView(APIView):
                 get_error_message("ANALYTICS_EXECUTION_NOT_FOUND")
             )
 
-        return self._build_analytics_response(execution, eval_names, include_summary)
+        return self._build_analytics_response(
+            request, organization, execution, eval_names, include_summary
+        )
 
     def _handle_run_test(
-        self, run_test_name, organization, eval_names, include_summary
+        self, request, run_test_name, organization, eval_names, include_summary
     ):
         run_tests = RunTest.objects.filter(
-            name=run_test_name, organization=organization
+            run_test_workspace_filter(request),
+            name=run_test_name,
+            organization=organization,
+            deleted=False,
         )
         if not run_tests.exists():
             return self._gm.not_found(get_error_message("ANALYTICS_RUN_TEST_NOT_FOUND"))
@@ -626,19 +700,24 @@ class SimulationAnalyticsView(APIView):
             )
 
         return self._build_analytics_response(
-            latest_execution, eval_names, include_summary
+            request, organization, latest_execution, eval_names, include_summary
         )
 
-    def _build_analytics_response(self, execution, eval_names, include_summary):
+    def _build_analytics_response(
+        self, request, organization, execution, eval_names, include_summary
+    ):
         """Build the analytics response for a given execution instance."""
         run_test = execution.run_test
         execution_id_str = str(execution.id)
 
-        # Eval summary (radar chart data)
-        all_eval_configs = _get_eval_configs_with_template(run_test)
+        # Eval summary (radar chart data) scoped to visible EvalTemplates
+        all_eval_configs, _ = _visible_eval_configs_for_request(
+            request, run_test, organization
+        )
         eval_configs = all_eval_configs
         if eval_names:
-            eval_configs = all_eval_configs.filter(name__in=eval_names)
+            wanted = set(eval_names)
+            eval_configs = [c for c in all_eval_configs if c.name in wanted]
 
         completed_calls = _get_completed_call_executions(run_test, execution_id_str)
         template_stats = _build_template_statistics(eval_configs, completed_calls)

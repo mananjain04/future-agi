@@ -496,7 +496,9 @@ def _held_back_from(request, job, suite_version_id=None) -> tuple[str, ...]:
     """The scenarios this caller may not read: the held-back cases for a coding agent,
     chosen on its first read; none for anyone else. A coding agent may read or pick
     only the default suite: ``suite_version_id`` is refused as not found otherwise."""
-    if coding_agent_key(request) is None:
+    from simulate.selectors.held_back import coding_agent_reader
+
+    if coding_agent_reader(request) is None:
         return ()
     return require_default_suite(job, suite_version_id).scenario_keys
 
@@ -3779,6 +3781,7 @@ class HarnessEnvironmentViewSet(HarnessStartingRecordsMixin, viewsets.ViewSet):
                 contract_version=version,
                 audience=viewer_audience(request),
                 hidden_scenarios=hidden,
+                user=request.user,
             ),
             hidden,
         )

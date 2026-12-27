@@ -2516,3 +2516,103 @@ def test_a_harness_eval_never_removed_is_returned_untouched(environment):
         ).count()
         == 1
     )
+
+
+@pytest.mark.django_db
+def test_visible_templates_excludes_legacy_workspace_none_from_nondefault_workspace(
+    organization, user
+):
+    from accounts.models.workspace import Workspace
+    from simulate.services.harness_evals import _visible_templates
+
+    non_default = Workspace.objects.create(
+        name="Non-default WS",
+        organization=organization,
+        is_default=False,
+        is_active=True,
+        created_by=user,
+    )
+    legacy_tpl = _template(
+        "legacy_org_eval",
+        ["conversation"],
+        tags=("Agents",),
+        owner="user",
+        organization=organization,
+        workspace=None,
+    )
+    scoped_tpl = _template(
+        "non_default_ws_eval",
+        ["conversation"],
+        tags=("Agents",),
+        owner="user",
+        organization=organization,
+        workspace=non_default,
+    )
+
+    visible_ids = set(
+        _visible_templates(organization, non_default).values_list("id", flat=True)
+    )
+    assert scoped_tpl.id in visible_ids
+    assert legacy_tpl.id not in visible_ids
+
+
+@pytest.mark.django_db
+def test_selected_evals_hides_inaccessible_template_from_detail(
+    environment, organization, user, workspace
+):
+    from accounts.models.workspace import Workspace
+    from simulate.services.harness_environment import _selected_evals
+
+    other_ws = Workspace.objects.create(
+        name="Other WS",
+        organization=organization,
+        is_default=False,
+        is_active=True,
+        created_by=user,
+    )
+    visible_tpl = _template(
+        "visible_selected_eval",
+        ["conversation"],
+        tags=("Agents",),
+        owner="user",
+        organization=organization,
+        workspace=workspace,
+    )
+    hidden_tpl = _template(
+        "other_ws_selected_eval",
+        ["conversation"],
+        tags=("Agents",),
+        owner="user",
+        organization=organization,
+        workspace=other_ws,
+    )
+    SimulateEvalConfig.objects.create(
+        run_test=environment.run_test,
+        eval_template=visible_tpl,
+        name="visible_selected_eval",
+        mapping={"conversation": "recording"},
+    )
+    SimulateEvalConfig.objects.create(
+        run_test=environment.run_test,
+        eval_template=hidden_tpl,
+        name="other_ws_selected_eval",
+        mapping={"conversation": "recording"},
+    )
+
+    rows = _selected_evals(environment)
+    assert [row["name"] for row in rows] == ["visible_selected_eval"]
+
+
+@pytest.mark.django_db
+def test_held_back_from_includes_coding_agent_mcp_reader(environment):
+    from types import SimpleNamespace
+    from simulate.selectors.held_back import CODING_AGENT_TOOL_GROUPS
+    from simulate.views.harness_environment import _held_back_from
+
+    req = SimpleNamespace(mcp_oauth_scopes=set(CODING_AGENT_TOOL_GROUPS))
+    fake_suite = SimpleNamespace(scenario_keys=("held_case_1",))
+    with patch(
+        "simulate.views.harness_environment.require_default_suite",
+        return_value=fake_suite,
+    ):
+        assert _held_back_from(req, environment) == ("held_case_1",)

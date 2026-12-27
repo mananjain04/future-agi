@@ -384,22 +384,27 @@ def is_regrading_a_finished_harness_run(test_execution) -> bool:
     return is_harness_run_test(test_execution.run_test_id)
 
 
-def _visible_templates(organization, workspace):
-    """Templates this organization may select: its own plus system-owned, never another tenant's.
-
-    Drafts are excluded here rather than at the offer gate, so no path can
-    bind one: `visible_ui` false is what the create/edit form sets while an
-    eval is still being written.
-
-    No explicit ``deleted=False`` here: `no_workspace_objects`
-    (`NoWorkspaceFilterManager`) already filters `deleted=False` in its own
-    `get_queryset`, so this function only needs to exclude what the manager
-    does not (workspace/organization scope, drafts).
+def _visible_templates(
+    organization, workspace, *, has_global_workspace_access: bool = False
+):
+    """Templates this organization and workspace may select: built-ins plus
+    templates in the caller's active workspace scope, never another tenant's
+    or another workspace's private templates.
     """
-    visible_scope = Q(organization=organization) | Q(organization__isnull=True)
-    workspace_scope = Q(workspace=workspace) | Q(workspace__isnull=True)
+    from accounts.models.workspace import Workspace
+    from model_hub.utils.eval_template_visibility import visible_eval_template_q
+
+    org_id = getattr(organization, "id", organization)
+    ws_obj = workspace
+    if ws_obj is not None and not hasattr(ws_obj, "organization_id"):
+        ws_obj = Workspace.objects.filter(id=ws_obj).first()
     return EvalTemplate.no_workspace_objects.filter(
-        visible_scope, workspace_scope, visible_ui=True
+        visible_eval_template_q(
+            org_id,
+            ws_obj,
+            has_global_workspace_access=has_global_workspace_access,
+        ),
+        visible_ui=True,
     )
 
 

@@ -110,7 +110,11 @@ class CICDEvaluationsView(APIView):
             )
         try:
             gates = {run.id: get_gate(run) for run in evaluation_runs}
-            baseline_runs = _get_baseline_runs(evaluation_runs, gates)
+            baseline_runs = _get_baseline_runs(
+                evaluation_runs,
+                gates,
+                workspace=getattr(request, "workspace", None),
+            )
 
             evaluation_runs_processing = are_evaluation_runs_processing(
                 evaluation_runs + list(baseline_runs.values())
@@ -170,8 +174,10 @@ class CICDEvaluationsView(APIView):
             )
 
 
-def _get_baseline_runs(evaluation_runs, gates):
+def _get_baseline_runs(evaluation_runs, gates, *, workspace=None):
     """The baseline runs gated runs compare against, by (project id, version)."""
+    from tfc.utils.base_model import workspace_scope_q
+
     wanted = {
         (run.project_id, gates[run.id].get("baseline_version"))
         for run in evaluation_runs
@@ -180,10 +186,13 @@ def _get_baseline_runs(evaluation_runs, gates):
     if not wanted:
         return {}
 
-    baseline_runs = EvaluationRun.objects.filter(
+    qs = EvaluationRun.objects.filter(
         project_id__in={project_id for project_id, _ in wanted},
         version__in={version for _, version in wanted},
-    ).select_related("project")
+    )
+    if workspace is not None:
+        qs = qs.filter(workspace_scope_q(EvaluationRun, workspace))
+    baseline_runs = qs.select_related("project")
     return {
         (run.project_id, run.version): run
         for run in baseline_runs

@@ -2293,6 +2293,7 @@ def environment_detail(
     contract_version: int = 1,
     audience: str = "customer",
     hidden_scenarios: Collection[str] = (),
+    user: Any = None,
 ) -> dict[str, Any]:
     """The whole environment, section by section, from what the job already holds.
 
@@ -2341,7 +2342,7 @@ def environment_detail(
         actor_cast=actor_cast,
     )
     personas = _personas(scenarios)
-    selected = _selected_evals(job)
+    selected = _selected_evals(job, user=user)
     overview = environment_row(job, version_contract(job))
     overview.update(
         {
@@ -2954,7 +2955,7 @@ def eval_modality(job: HostedHarnessJob) -> str:
     return "voice" if agent_type(job) == AGENT_TYPE_VOICE else "text"
 
 
-def _selected_evals(job: HostedHarnessJob) -> list[dict[str, Any]]:
+def _selected_evals(job: HostedHarnessJob, *, user: Any = None) -> list[dict[str, Any]]:
     """The platform evals bound to this environment's run test, in the order chosen.
 
     Only the rows that carry a mapping. A row with an empty mapping is one
@@ -2969,6 +2970,7 @@ def _selected_evals(job: HostedHarnessJob) -> list[dict[str, Any]]:
     job's artifact level keeps none, since it has nothing to grade there; the
     row is still listed, never dropped, so it can be seen and removed.
     """
+    from model_hub.utils.eval_template_visibility import visible_eval_template_ids
     from simulate.services.eval_config_edit import is_harness_managed
     from simulate.services.harness_eval_suggestions import eval_requirement
     from simulate.services.harness_evals import (
@@ -2978,6 +2980,9 @@ def _selected_evals(job: HostedHarnessJob) -> list[dict[str, Any]]:
         recordings_kept,
         selected_eval_configs,
     )
+    from simulate.utils.test_execution_utils import (
+        eval_template_visible_to_organization,
+    )
 
     run_test = job.run_test if job.run_test_id else None
     if run_test is None:
@@ -2986,8 +2991,35 @@ def _selected_evals(job: HostedHarnessJob) -> list[dict[str, Any]]:
     keeps_recordings = recordings_kept(job.artifact_level)
     rows: list[dict[str, Any]] = []
     configs = selected_eval_configs(run_test, mapping_only=True)
-    labels = _scenario_column_labels(run_test, configs)
-    for config in configs:
+    org_configs = [
+        config
+        for config in configs
+        if eval_template_visible_to_organization(
+            config.eval_template, job.organization_id
+        )
+    ]
+    has_global_access = bool(
+        user is not None
+        and hasattr(user, "has_global_workspace_access")
+        and job.organization is not None
+        and user.has_global_workspace_access(job.organization)
+    )
+    visible_ids = visible_eval_template_ids(
+        [
+            config.eval_template_id
+            for config in org_configs
+            if getattr(config, "eval_template_id", None)
+        ],
+        job.organization_id,
+        job.workspace,
+        has_global_workspace_access=has_global_access,
+        include_deleted=True,
+        include_legacy_org_level=True,
+    )
+    labels = _scenario_column_labels(run_test, org_configs)
+    for config in org_configs:
+        if str(getattr(config, "eval_template_id", "")) not in visible_ids:
+            continue
         # `eval_template` is a non-nullable FK joined by `select_related`, so
         # this is never `None` regardless of the template's own soft-delete
         # state.
@@ -3570,7 +3602,13 @@ def _agent(job: HostedHarnessJob) -> dict[str, Any] | None:
         return None
     pinned = default_agent_version_id(job)
     version = (
-        (AgentVersion._base_manager.filter(id=pinned).first() if pinned else None)
+        (
+            AgentVersion._base_manager.filter(
+                id=pinned, organization_id=job.organization_id, deleted=False
+            ).first()
+            if pinned
+            else None
+        )
         or metadata_version
         or (unpinned_agent_version(job) if run_test is not None else None)
     )

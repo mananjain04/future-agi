@@ -166,6 +166,9 @@ def find_evaluation_runs(project_name, versions, organization, workspace=None):
     organization's project or of a soft-deleted project are never returned,
     so they count as missing.
     """
+    from tfc.utils.base_model import workspace_scope_q
+    from tracer.utils.workspace_scope import project_workspace_scope_q
+
     project_filters = {
         "name": project_name,
         "organization": organization,
@@ -176,15 +179,24 @@ def find_evaluation_runs(project_name, versions, organization, workspace=None):
         "organization": organization,
     }
     if workspace is not None:
-        project_filters["workspace"] = workspace
-        run_filters["workspace"] = workspace
-    projects = Project.objects.filter(**project_filters)
-    evaluation_runs = list(
-        EvaluationRun.objects.filter(
-            project__in=projects,
-            **run_filters,
-        ).select_related("project")
-    )
+        projects = Project.objects.filter(
+            project_workspace_scope_q(workspace), **project_filters
+        )
+        evaluation_runs = list(
+            EvaluationRun.objects.filter(
+                workspace_scope_q(EvaluationRun, workspace),
+                project__in=projects,
+                **run_filters,
+            ).select_related("project")
+        )
+    else:
+        projects = Project.objects.filter(**project_filters)
+        evaluation_runs = list(
+            EvaluationRun.objects.filter(
+                project__in=projects,
+                **run_filters,
+            ).select_related("project")
+        )
     found_versions = {run.version for run in evaluation_runs}
     missing_versions = sorted(set(versions) - found_versions)
     return evaluation_runs, missing_versions
