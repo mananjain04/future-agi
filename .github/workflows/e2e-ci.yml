@@ -3221,7 +3221,6 @@ jobs:
           if ! python3 -I .github/scripts/e2e_images.py load default; then
             docker buildx bake -f e2e/stack/docker-bake.hcl default
           fi
-          docker buildx prune -af
           for var in FUTURE_AGI_VERSION FRONTEND_VERSION FI_COLLECTOR_VERSION E2E_FI_COLLECTOR_VERSION \
               AGENTCC_GATEWAY_VERSION CODE_EXECUTOR_VERSION E2E_GOOGLE_IMAGE_TAG; do
             echo "$var=$IMAGE_TAG" >> "$GITHUB_ENV"
@@ -3231,6 +3230,47 @@ jobs:
         # candidate's harness and stack, and none of them can read the login.
         if: always()
         run: rm -rf -- "$RUNNER_TEMP/ghcr-ro"
+      - name: Generate a one-day profile licence with the backend's locked dependencies
+        run: |
+          umask 077
+          private=$(mktemp -d /tmp/error-feed.XXXXXXXX)
+          echo "ERROR_FEED_DIR=$private" >> "$GITHUB_ENV"
+          echo "TH8613_LICENSE_ENV=$private/license.env" >> "$GITHUB_ENV"
+          docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint python \
+            -v "$GITHUB_WORKSPACE:/src:ro" -v "$private:$private" "futureagi/future-agi:$IMAGE_TAG" \
+            -I /src/e2e/scripts/create-error-feed-license.py --output "$private/license.env"
+      - name: Drop the buildkit copy of the built images
+        # As in the e2e job: buildx holds a second copy of every loaded image.
+        # Run the drop in the background while harness setup and vendor pulls run;
+        # the prefetch await below waits for it before the stack starts.
+        run: |
+          rm -f /tmp/buildkit-drop.status
+          # shellcheck disable=SC2016 # expanded by the background shell
+          nohup bash -c 'status=0; docker buildx prune -af || true; df -h / /mnt || status=$?
+            echo "$status" > /tmp/buildkit-drop.status' > /tmp/buildkit-drop.log 2>&1 &
+      - name: Prefetch vendor images
+        # The same retried vendor pulls as the other stack boots, started in the
+        # background after the profile licence is generated so they overlap with
+        # harness setup, Playwright/Chromium, and the buildkit drop.
+        shell: bash
+        run: |
+          rm -f /tmp/e2e-pull.status /tmp/e2e-pull.log
+          # shellcheck disable=SC2016 # expanded by the background shell
+          nohup bash -c '
+            status=0
+            {
+              command -v rg >/dev/null || sudo apt-get install -y --no-install-recommends ripgrep
+              services=(postgres clickhouse redis minio temporal mock-llm mock-slack mock-daytona
+                peerdb-server peerdb-flow-worker peerdb-flow-snapshot-worker
+                peerdb-flow-api peerdb-catalog peerdb-temporal peerdb-minio
+                property-catalog-kafka property-catalog-topic-init
+                property-catalog-runtime-volume-init)
+              for service in "${services[@]}"; do
+                bash .github/scripts/registry-retry.sh "Vendor prefetch for $service" bin/e2e compose pull --policy missing "$service" || exit $?
+              done
+            } || status=$?
+            echo "$status" > /tmp/e2e-pull.status
+          ' > /tmp/e2e-pull.log 2>&1 &
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
@@ -3255,32 +3295,19 @@ jobs:
             echo "::warning title=Chromium::The browser did not start without its OS packages; installing them with apt."
             npx playwright install-deps chromium
           fi
-      - name: Generate a one-day profile licence with the backend's locked dependencies
-        run: |
-          umask 077
-          private=$(mktemp -d /tmp/error-feed.XXXXXXXX)
-          echo "ERROR_FEED_DIR=$private" >> "$GITHUB_ENV"
-          echo "TH8613_LICENSE_ENV=$private/license.env" >> "$GITHUB_ENV"
-          docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint python \
-            -v "$GITHUB_WORKSPACE:/src:ro" -v "$private:$private" "futureagi/future-agi:$IMAGE_TAG" \
-            -I /src/e2e/scripts/create-error-feed-license.py --output "$private/license.env"
-      - name: Prefetch vendor images
-        # The same retried vendor pulls as the other stack boots, one service at a
-        # time, so one registry rate limit or transient error cannot fail the boot.
-        # .github/scripts/registry-retry.sh retries rate limits (30, 60, 120 s) and
-        # transient errors, and fails at once on auth, tag and configuration errors.
-        # The entitled profile reads the generated licence file, so this runs after it.
+      - name: Await the vendor image prefetch
+        # Waits for both the background buildkit drop and the vendor image pulls
+        # before anything starts the stack; exits non-zero on failure or timeout.
         shell: bash
         run: |
-          command -v rg >/dev/null || sudo apt-get install -y --no-install-recommends ripgrep
-          services=(postgres clickhouse redis minio temporal mock-llm mock-slack mock-daytona
-            peerdb-server peerdb-flow-worker peerdb-flow-snapshot-worker
-            peerdb-flow-api peerdb-catalog peerdb-temporal peerdb-minio
-            property-catalog-kafka property-catalog-topic-init
-            property-catalog-runtime-volume-init)
-          for service in "${services[@]}"; do
-            bash .github/scripts/registry-retry.sh "Vendor prefetch for $service" bin/e2e compose pull --policy missing "$service"
-          done
+          for _ in $(seq 450); do [ -s /tmp/buildkit-drop.status ] && break; sleep 2; done
+          cat /tmp/buildkit-drop.log
+          [ -s /tmp/buildkit-drop.status ] || { echo "::error::The buildkit copy drop did not finish."; exit 1; }
+          [ "$(cat /tmp/buildkit-drop.status)" = 0 ] || exit "$(cat /tmp/buildkit-drop.status)"
+          for _ in $(seq 450); do [ -s /tmp/e2e-pull.status ] && break; sleep 2; done
+          cat /tmp/e2e-pull.log
+          [ -s /tmp/e2e-pull.status ] || { echo "::error::The vendor image prefetch did not finish."; exit 1; }
+          exit "$(cat /tmp/e2e-pull.status)"
       # The saved Distributed dump (futureagi/.ci/e2e_db.py CONSUMERS), when
       # E2E_DB_REUSE names error-feed: restored into this stack's Postgres
       # before the boot, whose migrate then applies what the licence adds
@@ -3475,7 +3502,6 @@ jobs:
           if ! python3 -I .github/scripts/e2e_images.py load backend; then
             docker buildx bake -f e2e/stack/docker-bake.hcl backend
           fi
-          docker buildx prune -af
           echo "FUTURE_AGI_VERSION=$IMAGE_TAG" >> "$GITHUB_ENV"
       - name: Delete the private registry config
         # Right after the bake, pass or fail: the later steps run this
@@ -3491,6 +3517,14 @@ jobs:
           docker run --rm --network none --user "$(id -u):$(id -g)" --entrypoint python \
             -v "$GITHUB_WORKSPACE:/src:ro" -v "$private:$private" "futureagi/future-agi:$IMAGE_TAG" \
             -I /src/e2e/scripts/create-error-feed-license.py --output "$private/license.env"
+      - name: Drop the buildkit copy of the built images
+        # As in the e2e job: drop the local buildkit cache copy in the background
+        # while the saved dump downloads and vendor images pull; awaited below.
+        run: |
+          rm -f /tmp/buildkit-drop.status
+          # shellcheck disable=SC2016 # expanded by the background shell
+          nohup bash -c 'status=0; docker buildx prune -af || true; df -h / /mnt || status=$?
+            echo "$status" > /tmp/buildkit-drop.status' > /tmp/buildkit-drop.log 2>&1 &
       - name: Download the saved database dump
         if: steps.db-prefetched.outputs.staged != 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -3505,6 +3539,10 @@ jobs:
           for service in postgres redis clickhouse temporal; do
             bash .github/scripts/registry-retry.sh "Vendor prefetch for $service" bin/e2e compose pull --policy missing "$service"
           done
+          for _ in $(seq 450); do [ -s /tmp/buildkit-drop.status ] && break; sleep 2; done
+          cat /tmp/buildkit-drop.log
+          [ -s /tmp/buildkit-drop.status ] || { echo "::error::The buildkit copy drop did not finish."; exit 1; }
+          [ "$(cat /tmp/buildkit-drop.status)" = 0 ] || exit "$(cat /tmp/buildkit-drop.status)"
           bin/e2e compose up -d --wait postgres redis clickhouse temporal
       - name: Compare the restored and forward-migrated dump with a fresh entitled migrate
         timeout-minutes: 35
